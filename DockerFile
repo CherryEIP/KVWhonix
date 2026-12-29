@@ -1,0 +1,71 @@
+FROM debian:trixie-slim
+
+# Package list, reduced to what is used here: https://www.whonix.org/wiki/KVM#Debian
+# dbus-daemon and xauth: needed to run virt-manager on the host display
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        qemu-system-x86 qemu-system-modules-spice qemu-utils \
+        libvirt-daemon libvirt-daemon-driver-qemu libvirt-daemon-driver-storage \
+        libvirt-daemon-driver-nodedev libvirt-clients \
+        virt-manager gir1.2-spiceclientgtk-3.0 passt \
+        dbus-daemon xauth \
+    && rm -rf /var/lib/apt/lists/*
+
+# Creates a user matching the host user, then drops root
+COPY --chmod=755 <<'EOF' /entrypoint.sh
+#!/bin/sh
+set -eu
+
+# The user already exists when the container is restarted with "docker start"
+if ! id whonix >/dev/null 2>&1; then
+    groupadd -o -g "$HOST_GID" whonix
+    groupadd -o -g "$KVM_GID" hostkvm
+    useradd -o -m -u "$HOST_UID" -g "$HOST_GID" -G hostkvm whonix
+fi
+
+export HOME=/home/whonix
+exec setpriv --reuid whonix --regid whonix --init-groups dbus-run-session /start-whonix.sh
+EOF
+
+COPY --chmod=755 <<'EOF' /start-whonix.sh
+#!/bin/sh
+set -eu
+
+export LIBVIRT_DEFAULT_URI=qemu:///session
+VMS="Whonix-Gateway Whonix-Workstation"
+
+# Make the X cookie valid for the container hostname
+if [ -f /host.Xauthority ]; then
+    export XAUTHORITY="$HOME/.Xauthority"
+    touch "$XAUTHORITY"
+    xauth -i -f /host.Xauthority nlist | sed 's/^..../ffff/' | xauth -f "$XAUTHORITY" nmerge -
+fi
+
+# Remove the libvirt state left by a previous start, the disks are in /images
+rm -rf "$HOME/.config/libvirt" "$HOME/.cache/libvirt"
+
+# Ref: https://www.whonix.org/wiki/KVM (section "Tell libvirt to stop trying to adjust resources limits")
+mkdir -p "$HOME/.config/libvirt"
+printf 'max_core = 0\nmax_processes = 0\nmax_files = 0\n' > "$HOME/.config/libvirt/qemu.conf"
+
+# The Whonix XML files expect the disks in a pool named "default"
+virsh pool-define-as default dir --target /images
+virsh pool-start default
+
+for vm in $VMS; do
+    virsh define "/images/$vm.xml"
+    virsh start "$vm"
+done
+
+virt-manager --connect "$LIBVIRT_DEFAULT_URI" --no-fork || true
+
+# Shut the VMs down cleanly when the window is closed, so the disks are not corrupted
+echo "Shutting down Whonix..."
+for vm in $VMS; do
+    virsh shutdown "$vm" || true
+done
+while [ -n "$(virsh list --name)" ]; do
+    sleep 1
+done
+EOF
+
+ENTRYPOINT ["/entrypoint.sh"]
